@@ -1,0 +1,61 @@
+# ------------------------------
+# 🔥 PYTHON VIRTUAL ENVIRONMENTS
+# ------------------------------
+venv/
+.venv/
+*/venv/
+*/.venv/
+
+# ------------------------------
+# 🔥 PYTHON CACHE & TEMP FILES
+# ------------------------------
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.log
+*.tmp
+
+# ------------------------------
+# 🔥 LOCAL DATABASE (ChromaDB)
+# ------------------------------
+local_db/
+*/local_db/
+
+# ------------------------------
+# 🔥 AUDIO, VIDEO & IMAGE FILES
+# ------------------------------
+*.wav
+*.mp3
+*.mp4
+*.m4a
+*.aac
+*.ogg
+*.flac
+
+*.png
+*.jpg
+*.jpeg
+*.bmp
+
+# ------------------------------
+# 🔥 LARGE GENERATED FILES
+# ------------------------------
+results.txt
+*.iml
+
+# ------------------------------
+# 🔥 IDE FILES
+# ------------------------------
+# PyCharm / IntelliJ
+.idea/
+*.iml
+
+# VSCode
+.vscode/
+
+# ------------------------------
+# 🔥 OS TEMP FILES
+# ------------------------------
+.DS_Store
+Thumbs.db
