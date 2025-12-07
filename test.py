@@ -76,7 +76,8 @@ def add_document_to_memory(collection, file_path):
             text = pytesseract.image_to_string(img, lang="eng+slk")  # slovenčina + angličtina
             if not text.strip():
                 print("⚠️ OCR nenašlo žiadny text v obrázku.")
-                return
+                # aj bez textu musíme uložiť obrázok do databázy!
+                text = ""
         except Exception as e:
             print(f"❌ Chyba pri OCR spracovaní: {e}")
             return
@@ -84,21 +85,47 @@ def add_document_to_memory(collection, file_path):
         text = transcribe_audio(file_path)
         if not text:
             print("⚠️ Audio súbor neobsahuje žiadny rozpoznateľný text.")
-            return
+            text = "[AUDIO_NO_TEXT]"
+
+    elif file_path.lower().endswith((".mp4", ".mov", ".mkv", ".avi")):
+        print("🎥 Video súbor uložený do databázy.")
+        text = "[VIDEO_FILE]"  # videá nemajú text → placeholder
+
 
     else:
-        print("❌ Nepodporovaný typ súboru. Použi .pdf, .txt, .png, .jpg alebo .jpeg.")
-        return
+        print(f"⚠️ Neznámy typ súboru: {file_path}")
+        text = ""
 
     chunks = chunk_text(text)
     doc_id_base = os.path.basename(file_path)
 
     for i, chunk in enumerate(chunks):
         chunk_id = f"{doc_id_base}_chunk_{i}"
-        metadata = {"source": file_path, "chunk_index": i}
-        collection.upsert(documents=[chunk], metadatas=[metadata], ids=[chunk_id])
+
+        ext = os.path.splitext(file_path)[1].lower()
+
+        metadata = {
+            "source": file_path,
+            "chunk_index": i,
+
+            # rozpoznanie typov súborov
+            "file_type": ext,
+            "is_image": ext in [".png", ".jpg", ".jpeg"],
+            "is_audio": ext in [".mp3", ".wav", ".m4a"],
+            "is_video": ext in [".mp4", ".mov", ".mkv", ".avi"],
+
+            # pre obrázky nechávame pôvodný systém
+            "image_path": file_path if ext in [".png", ".jpg", ".jpeg"] else None
+        }
+
+        collection.upsert(
+            documents=[chunk],
+            metadatas=[metadata],
+            ids=[chunk_id]
+        )
 
     print(f"✅ Súbor {file_path} bol pridaný do znalostnej databázy ({len(chunks)} častí).")
+
 
 
 from datetime import datetime
@@ -118,17 +145,99 @@ def translate_to_en(text):
         return text
 
 
+def find_related_images(results):
+    """
+    Vráti iba jeden NAJRELEVANTNEJŠÍ obrázok.
+    Nie všetky obrázky.
+    """
+    best_img = None
+    best_score = float("inf")
+
+    # iterate results
+    for metadatas, distances in zip(results["metadatas"], results["distances"]):
+        for meta, score in zip(metadatas, distances):
+
+            # musí to byť obrázok
+            if not meta.get("is_image", False):
+                continue
+
+            img_path = meta.get("image_path")
+            if not img_path or not os.path.exists(img_path):
+                continue
+
+            # vyber iba NAJLEPŠÍ obrázok (najnižšia vzdialenosť = najlepší match)
+            if score < best_score:
+                best_score = score
+                best_img = img_path
+
+    # výsledok musí byť list
+    return [best_img] if best_img else []
+
+
+def get_last_uploaded_media(collection, kind="audio"):
+    data = collection.get()
+    media = []
+
+    for meta in data["metadatas"]:
+        if kind == "audio" and meta.get("is_audio"):
+            media.append(meta["source"])
+        elif kind == "video" and meta.get("is_video"):
+            media.append(meta["source"])
+
+    if not media:
+        return None
+
+    return media[-1]  # posledný nahraný
+
+
+def audio_action_from_message(message):
+
+    msg = message.lower()
+
+    if "extrahuj" in msg and "zvuk" in msg:
+        return "extract"
+
+    if ("oddeli" in msg or "oddelit" in msg) and "bicie" in msg:
+        return "drums"
+
+    if "zlepši" in msg or "zlepsit" in msg:
+        return "enhance"
+
+    if "prepis" in msg or "transkrib" in msg:
+        return "transcribe"
+
+    return None
+
+
+def make_public_audio(path):
+    import gradio as gr
+    return gr.make_temp_url(path)
+
+
+
+
+
+
+
 def query_knowledge(collection, question=None, mode="explain", reasoning_mode="synthesis"):
-    """
-    Získa odpoveď alebo vytvorí kvíz na základe znalostnej bázy.
-    reasoning_mode = "strict" alebo "synthesis"
-    """
+    # --- NORMALIZÁCIA REŽIMU ---
+    # Gradio posiela "Výklad" alebo "Testovanie"
+    # Interné režimy sú "explain" a "quiz"
+    if mode == "Výklad":
+        mode = "explain"
+    elif mode == "Testovanie":
+        mode = "quiz"
+
+    # Neznámy režim → fallback na explain
+    if mode not in ["explain", "quiz"]:
+        print("❌ Neznámy režim, prepínam na 'explain'.")
+        mode = "explain"
+
     query_text = question if question else "generuj otázky z obsahu"
 
     # --- Normalizácia otázky pre lepšie vyhľadávanie ---
     normalized_queries = [query_text]
 
-    # Ak otázka začína na "čo je" alebo "čo znamená", pridaj synonymá
     q_lower = query_text.lower()
     if q_lower.startswith("čo je") or q_lower.startswith("co je"):
         term = q_lower.replace("čo je", "").replace("co je", "").strip(" ?")
@@ -139,10 +248,8 @@ def query_knowledge(collection, question=None, mode="explain", reasoning_mode="s
         term = q_lower.replace("to je", "").strip(" ?")
         normalized_queries.append(f"čo je {term}")
 
-    # Spojíme ich do jedného textu pre vyhľadávanie
     query_text = " | ".join(normalized_queries)
 
-    # --- Automatický preklad otázky do angličtiny pre lepšie vyhľadávanie ---
     translated_query = translate_to_en(query_text)
     print(f"🌐 Preložená otázka pre vyhľadávanie: {translated_query}")
 
@@ -150,48 +257,47 @@ def query_knowledge(collection, question=None, mode="explain", reasoning_mode="s
     results = collection.query(query_texts=[translated_query], n_results=5)
 
     if not results["documents"] or not results["documents"][0]:
-        print("⚠️ Nenašli sa žiadne informácie k tejto téme.")
-        print("Odpoveď: Neviem.")
-        return
+        print("⚠️ Nenašli sa žiadne informácie.")
+        return "Neviem.", []
 
-    # --- Zhromaždenie textu a kontrola kľúčových slov ---
+    # --- Verifikácia podľa kľúčových slov ---
     all_text = " ".join(results["documents"][0]).lower()
-    key_terms = [w for w in query_text.lower().split() if len(w) > 3]  # ignoruj krátke slová
+    key_terms = [w for w in query_text.lower().split() if len(w) > 3]
     found = any(term in all_text for term in key_terms)
 
     if not found:
-        print("⚠️ Žiadne kľúčové slovo z otázky sa v textoch nenachádza.")
-        print("Odpoveď: Neviem.")
-        return
+        print("⚠️ Žiadne kľúčové slovo z otázky sa nenachádza v textoch.")
+        return "Neviem.", []
 
     # --- Zhromaždenie kontextu ---
     print("\n🔍 Najrelevantnejšie časti textu:")
     context_parts, used_sources = [], set()
-    for i, (doc, meta, score) in enumerate(zip(results["documents"][0], results["metadatas"][0], results["distances"][0])):
+
+    for i, (doc, meta, score) in enumerate(
+        zip(results["documents"][0], results["metadatas"][0], results["distances"][0])
+    ):
         source = meta.get("source", "neznáme")
         used_sources.add(source)
         print(f" {i+1}. {source} (relevantnosť: {score:.4f})")
         context_parts.append(f"[{source}]\n{doc}")
+
     context = "\n\n".join(context_parts)
 
-    # --- Nastavenie štýlu odpovede podľa reasoning_mode ---
+    # --- Reasoning mode ---
     if reasoning_mode == "strict":
         reasoning_instruction = """
-Odpovedaj iba ak je odpoveď výslovne napísaná v texte.
-Ak ju nemožno priamo nájsť, napíš presne: "Neviem. Neopovedaj na temy ktore nesuvisia s dadatamy v kontexte ako napriklad recepty, navody, pocasie, matematicke alebo suctove vypocty a pod."
-"""
-    elif reasoning_mode == "synthesis":
-        reasoning_instruction = """
-Môžeš spájať informácie z viacerých viet alebo dokumentov a logicky odvodiť odpoveď.
-Musíš však zostať verný textu – nič nepridávaj mimo toho, čo sa dá vyvodiť.
+Answer only if the answer is explicitly written in the text.
+If it cannot be found directly, reply exactly: "I don't know."
 """
     else:
-        reasoning_instruction = ""
+        reasoning_instruction = """
+You may combine information, but do NOT add anything outside the text.
+"""
 
-    # --- Príprava promptu pre model ---
+    # --- Príprava promptu ---
     if mode == "explain":
         system_prompt = f"""
-Si AI Tutor, ktorý odpovedá iba na základe nižšie uvedených textov.
+Si AI Tutor, ktorý odpovedá iba na základe uvedených textov.
 {reasoning_instruction}
 
 Ak odpoveď nemožno vyvodiť z textu, napíš presne: "Neviem."
@@ -203,60 +309,64 @@ Odpoveď:
 """
     elif mode == "quiz":
         system_prompt = f"""
-Vytvor kvíz iba z textu uvedeného nižšie.
-Generuj 3 otázky s výberom (A–D) a 2 otvorené otázky.
-Ak text neobsahuje dostatok informácií, napíš presne "Neviem."
+Vytvor kvíz iba z nasledujúcich textov:
 ---
 {context}
 """
     else:
-        print("❌ Neznámy režim. Použi 'explain' alebo 'quiz'.")
-        return
+        return "Neviem.", []
 
     # --- Zavolaj model ---
     def safe_ollama_chat(messages):
-        """Bezpečné volanie Ollama — automaticky vyberie dostupný model."""
         try:
             return ollama.chat(model="mistral:7b", messages=messages)
-        except Exception as e:
-            if "not found" in str(e).lower():
-                print("⚠️ Model 'mistral:7b' nebol nájdený, skúšam 'mistral'...")
-                try:
-                    return ollama.chat(model="mistral", messages=messages)
-                except Exception as e2:
-                    if "not found" in str(e2).lower():
-                        print("⚠️ Model 'mistral' tiež chýba, prechádzam na 'llama2'...")
-                        return ollama.chat(model="llama2", messages=messages)
-                    else:
-                        raise e2
-            else:
-                raise e
+        except:
+            try:
+                return ollama.chat(model="mistral", messages=messages)
+            except:
+                return ollama.chat(model="llama2", messages=messages)
 
     response = safe_ollama_chat([
-        {"role": "system",
-         "content": "Si AI Tutor, ktorý odpovedá iba na základe textov. Ak informácia chýba, odpovedz 'Neviem.'"},
+        {"role": "system", "content": "Si AI Tutor. Odpovedaj iba z textu."},
         {"role": "user", "content": system_prompt}
     ])
+
     answer = response["message"]["content"].strip()
 
-    # --- Výpis odpovede ---
     print(f"\n🧠 Režim: {mode.upper()} ({reasoning_mode})")
     print(answer)
 
-    # --- Logovanie ---
+    # --- LOG ---
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with open("results.txt", "a", encoding="utf-8") as log:
-        log.write(f"\n\n==== {timestamp} | Režim: {mode.upper()} ({reasoning_mode}) ====\n")
-        if question:
-            log.write(f"Otázka: {question}\n")
-        log.write("Použité zdroje:\n")
+        log.write(f"\n\n==== {timestamp} ====\n")
+        log.write(f"Otázka: {question}\n")
         for src in used_sources:
-            log.write(f" - {src}\n")
+            log.write(f"- {src}\n")
         log.write("\nOdpoveď:\n")
-        log.write(answer)
-        log.write("\n" + "=" * 60 + "\n")
+        log.write(answer + "\n")
+        log.write("=" * 60 + "\n")
 
-    print("💾 Výsledok bol uložený do 'results.txt'.")
+    print("💾 Výsledok uložený do 'results.txt'.")
+
+    # --- OBRÁZKY ---
+    images = find_related_images(results)
+    # ——— FILTER NA OBRÁZKY ———
+
+    question_lower = question.lower()
+
+    # ak otázka sa nepýta na obrázok, tak obrázky nezobrazuj
+    image_keywords = ["obrázok", "obrazok", "obraz", "foto", "fotka", "ukáž", "ukaž", "pozri"]
+
+    if not any(k in question_lower for k in image_keywords):
+        print("🛑 Otázka nie je o obrázku → obrázky skryté.")
+        images = []  # ignorujeme obrázky
+
+    return answer, images
+
+
+
+
 
 
 
@@ -386,44 +496,110 @@ def enhance_audio(audio_path):
 
 import gradio as gr
 
+import shutil, uuid
+
+def make_public_image(path):
+    os.makedirs("static", exist_ok=True)
+    new_path = os.path.join("static", f"{uuid.uuid4().hex}{os.path.splitext(path)[1]}")
+    shutil.copy(path, new_path)
+    return new_path
+
+
+
+
 def chat_with_tutor(message, history, mode):
-    """Chatová funkcia s históriou – Tutor reaguje plynulo ako ChatGPT."""
     if not message.strip():
-        history.append(("⚠️", "Zadaj otázku, prosím."))
-        return history
+        history.append(["⚠️", "Zadaj otázku prosím."])
+        return history, None
 
-    if mode == "Výklad":
-        query_knowledge(collection, question=message, mode="explain")
-    elif mode == "Testovanie":
-        query_knowledge(collection, question=message, mode="quiz")
-    else:
-        history.append(("❌", "Neznámy režim."))
-        return history
+    action = audio_action_from_message(message)
 
-    # Prečítanie poslednej odpovede
-    try:
-        with open("results.txt", "r", encoding="utf-8") as f:
-            lines = f.readlines()
-            for i in reversed(range(len(lines))):
-                if lines[i].strip().startswith("Odpoveď:"):
-                    answer = "".join(lines[i + 1:]).strip().split("=" * 60)[0]
-                    break
-            else:
-                answer = "Neviem."
-    except FileNotFoundError:
-        answer = "⚠️ Nepodarilo sa načítať výsledok."
+    if action:
 
+        # ------- EXTRACT AUDIO -------
+        if action == "extract":
+            video = get_last_uploaded_media(collection, "video")
+            if not video:
+                history.append([message, "❌ Nenašiel som žiadne video v databáze."])
+                return history, None
+
+            audio_result = extract_audio(video)
+            if audio_result:
+                history.append([message, "🎧 Zvuk extrahovaný!"])
+                return history, audio_result
+
+        # ------- DRUMS -------
+        if action == "drums":
+            audio = get_last_uploaded_media(collection, "audio")
+            if not audio:
+                history.append([message, "❌ Nenašiel som žiadne audio."])
+                return history, None
+
+            drum_res = separate_drums(audio)
+            history.append([message, "🥁 Oddelené bicie!"])
+            return history, drum_res
+
+        # ------- ENHANCE -------
+        if action == "enhance":
+            audio = get_last_uploaded_media(collection, "audio")
+            if not audio:
+                history.append([message, "❌ Nenašiel som žiadne audio."])
+                return history, None
+
+            enh = enhance_audio(audio)
+            history.append([message, "✨ Vylepšený zvuk!"])
+            return history, enh
+
+        # ------- TRANSCRIBE -------
+        if action == "transcribe":
+            audio = get_last_uploaded_media(collection, "audio")
+            if not audio:
+                history.append([message, "❌ Nenašiel som žiadne audio."])
+                return history, None
+
+            text = transcribe_audio(audio)
+            history.append([message, "📝 Prepis audia:\n" + text])
+            return history, None
+
+    # ------------- NORMAL TUTOR MODE -------------
+
+
+    answer, images = query_knowledge(collection, question=message, mode=mode)
+    # Odstránenie textových ciest
+    import re
+    answer = re.sub(r"[A-Z]:\\\\[^\\n\\r]+", "", answer).strip()
+
+    # Najprv textová odpoveď
     history.append((message, answer))
-    return history
+
+    # pridaj obrázky jeden po druhom do chatbota
+    for p in images:
+        public_p = make_public_image(p)
+        history.append((None, (public_p,)))
 
 
-def handle_file_upload(file):
-    """Nahrá súbor do znalostnej databázy po pridaní používateľom."""
-    if file is None:
-        return "⚠️ Nahraj súbor prosím."
-    file_path = file.name
-    add_document_to_memory(collection, file_path)
-    return f"✅ Súbor '{os.path.basename(file_path)}' bol pridaný do databázy!"
+    for p in images:
+        public_p = make_public_image(p)
+        history.append([None, public_p])
+
+    return history, None
+
+
+
+
+
+def handle_file_upload(files):
+    if not files:
+        return "⚠️ Nahraj súbory prosím."
+
+    responses = []
+    for file in files:
+        file_path = file.name
+        add_document_to_memory(collection, file_path)
+        responses.append(f"📄 {os.path.basename(file_path)}")
+
+    return "✅ Pridané súbory:\n" + "\n".join(responses)
+
 
 
 # ---------- SPÚŠŤACIA ČASŤ ----------
@@ -498,77 +674,249 @@ if __name__ == "__main__":
 
         import gradio as gr
 
-        with gr.Blocks(title="🎓 AI Tutor s históriou a spracovaním médií") as iface:
-            gr.Markdown("## 🎓 AI Tutor – výklad / testovanie")
-            gr.Markdown("AI Tutor odpovedá iba z dokumentov, ktoré nahráš. Vyber režim, nahraj súbory a začni sa pýtať otázky.")
+        # Trošku "umelecký bordel" 😎
+        custom_css = """
+        body {
+            background: radial-gradient(circle at top left, #2b2b52 0, #111 40%, #050509 100%);
+            font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        }
 
-            # --- Sekcia: Výklad / Testovanie ---
-            with gr.Row():
-                chat_mode = gr.Radio(["Výklad", "Testovanie"], label="Režim", value="Výklad")
-                upload = gr.File(
-                    label="📂 Nahraj súbor (.pdf, .txt, .png, .jpg)",
-                    file_types=[".pdf", ".txt", ".png", ".jpg", ".jpeg"]
-                )
-                upload_output = gr.Textbox(label="🗂️ Stav nahrávania")
+        .ai-wrapper {
+            max-width: 1180px;
+            margin: 0 auto;
+            padding: 1.5rem 1rem 3rem 1rem;
+        }
 
-            upload.upload(handle_file_upload, upload, upload_output)
+        .ai-header {
+            margin-bottom: 1rem;
+            padding: 1rem 1.5rem;
+            border-radius: 18px;
+            background: rgba(255,255,255,0.03);
+            border: 1px solid rgba(255,255,255,0.06);
+            box-shadow: 0 18px 40px rgba(0,0,0,0.5);
+            backdrop-filter: blur(12px);
+        }
 
-            chatbot = gr.Chatbot(label="💬 Rozhovor s AI Tutorom")
-            msg = gr.Textbox(label="✏️ Napíš otázku")
-            clear = gr.Button("🧹 Vyčisti konverzáciu")
+        .ai-title {
+            font-size: 1.5rem;
+            font-weight: 700;
+            color: #f4f4ff;
+            letter-spacing: 0.03em;
+        }
 
-            def respond(message, history):
-                return chat_with_tutor(message, history, chat_mode.value)
+        .ai-subtitle {
+            font-size: 0.9rem;
+            color: #c5c5ff;
+            opacity: 0.9;
+        }
 
-            msg.submit(respond, [msg, chatbot], [chatbot])
-            clear.click(lambda: None, None, chatbot, queue=False)
+        .ai-pill {
+            display: inline-block;
+            padding: 0.2rem 0.7rem;
+            border-radius: 999px;
+            font-size: 0.75rem;
+            text-transform: uppercase;
+            letter-spacing: 0.12em;
+            border: 1px solid rgba(255,255,255,0.26);
+            color: #fefefe;
+            background: linear-gradient(120deg, rgba(255,151,151,0.32), rgba(151,196,255,0.16));
+            margin-bottom: 0.4rem;
+        }
 
-            # --- Oddelovač ---
-            gr.Markdown("---")
-            gr.Markdown("## 🥁 Spracovanie audio/video nahrávok")
+        .ai-card {
+            border-radius: 18px;
+            background: rgba(9,9,18,0.94);
+            border: 1px solid rgba(255,255,255,0.06);
+            box-shadow: 0 22px 50px rgba(0,0,0,0.65);
+            padding: 1.2rem 1.4rem;
+            position: relative;
+            overflow: hidden;
+        }
 
-            # --- Sekcia: Media spracovanie ---
-            with gr.Row():
-                media_file = gr.File(
-                    label="🎧 Nahraj video alebo audio súbor",
-                    file_types=[".mp3", ".wav", ".m4a", ".mp4", ".mov", ".mkv", ".avi"]
-                )
-                action = gr.Radio(
-                    ["Extrahovať zvuk", "Oddeliť bicie", "Zlepšiť kvalitu zvuku"],
-                    label="🔧 Vyber akciu",
-                    value="Extrahovať zvuk"
-                )
+        .ai-card::before {
+            content: "";
+            position: absolute;
+            inset: -40%;
+            background:
+              radial-gradient(circle at 0% 0%, rgba(255,255,255,0.09), transparent 55%),
+              radial-gradient(circle at 100% 0%, rgba(255,0,128,0.12), transparent 55%),
+              radial-gradient(circle at 0% 100%, rgba(0,255,200,0.08), transparent 60%);
+            opacity: 0.45;
+            mix-blend-mode: screen;
+            pointer-events: none;
+        }
 
-            process_button = gr.Button("🚀 Spusti spracovanie")
-            process_output_text = gr.Textbox(label="📜 Stav operácie")
-            process_output_audio = gr.Audio(label="🎧 Výsledný zvuk", interactive=False)
+        .ai-card-inner {
+            position: relative;
+            z-index: 2;
+        }
 
-            def process_media(file, action):
-                if file is None:
-                    return "⚠️ Nahraj súbor prosím.", None
+        .ai-section-title {
+            font-size: 1rem;
+            font-weight: 600;
+            color: #f7f7ff;
+            margin-bottom: 0.4rem;
+            display: flex;
+            gap: 0.35rem;
+            align-items: center;
+        }
 
-                path = file.name
-                if action == "Extrahovať zvuk":
-                    result = extract_audio(path)
-                elif action == "Oddeliť bicie":
-                    result = separate_drums(path)
-                elif action == "Zlepšiť kvalitu zvuku":
-                    result = enhance_audio(path)
-                else:
-                    return "❌ Neznáma akcia.", None
+        .ai-section-title span {
+            font-size: 1.1rem;
+        }
 
-                if result and os.path.exists(result):
-                    return f"✅ Hotovo! Výstup uložený v: {result}", result
-                else:
-                    return "⚠️ Spracovanie zlyhalo.", None
+        .ai-note {
+            font-size: 0.8rem;
+            color: #cfd0ff;
+            opacity: 0.9;
+            margin-bottom: 0.6rem;
+        }
 
-            process_button.click(
-                process_media,
-                inputs=[media_file, action],
-                outputs=[process_output_text, process_output_audio]
-            )
+        .gradio-radio input[type="radio"] {
+            cursor: pointer;
+        }
 
-        iface.launch()
+        .gradio-radio label {
+            cursor: pointer;
+        }
+
+        /* nech je chat vyšší */
+        .gradio-chatbot {
+            max-height: 520px;
+        }
+        """
+
+        with gr.Blocks(title="🎓 AI Drum Tutor", css=custom_css, theme=gr.themes.Soft()) as iface:
+            with gr.Column(elem_classes="ai-wrapper"):
+                # ---------------- HEADER ----------------
+                with gr.Column(elem_classes="ai-header"):
+                    gr.Markdown(
+                        """
+    <div class="ai-pill">AI Drum Tutor · beta</div>
+    <div class="ai-title">🎓 AI Tutor – výklad / testovanie & 🥁 Drum Lab</div>
+    <div class="ai-subtitle">
+    Tutor odpovedá <b>iba</b> z dokumentov, ktoré nahráš. 
+    Na spodku nájdeš sekciu pre experimenty s bicími nahrávkami (extrakcia zvuku, oddelenie bicích, zlepšenie kvality).
+    </div>
+                        """,
+                        elem_id="ai-header-md"
+                    )
+
+                # ---------------- TABS ----------------
+                with gr.Tabs():
+                    # ===== TAB 1 – Tutor =====
+                    with gr.TabItem("📚 AI Tutor"):
+                        with gr.Row():
+                            # LEFT CARD – režim + upload
+                            with gr.Column(scale=1, min_width=320, elem_classes="ai-card"):
+                                with gr.Column(elem_classes="ai-card-inner"):
+                                    gr.Markdown(
+                                        '<div class="ai-section-title"><span>🧠</span>Režim & zdroje</div>'
+                                        '<div class="ai-note">Vyber, či chceš vysvetľovanie alebo testovanie, a nahraj študijné materiály.</div>'
+                                    )
+                                    chat_mode = gr.Radio(
+                                        ["Výklad", "Testovanie"],
+                                        label="Režim",
+                                        value="Výklad"
+                                    )
+                                    upload = gr.Files(
+                                        label="📂 Nahraj súbor (.pdf, .txt, .png, .jpg)",
+                                        file_types=[".pdf", ".txt", ".png", ".jpg", ".jpeg"],
+                                    )
+                                    upload_output = gr.Textbox(
+                                        label="🗂️ Stav nahrávania",
+                                        lines=3
+                                    )
+                            upload.upload(handle_file_upload, upload, upload_output)
+
+                            # RIGHT CARD – chat
+                            with gr.Column(scale=2, elem_classes="ai-card"):
+                                with gr.Column(elem_classes="ai-card-inner"):
+                                    gr.Markdown(
+                                        '<div class="ai-section-title"><span>💬</span>Rozhovor s AI Tutorom</div>'
+                                        '<div class="ai-note">Pýtaj sa na čokoľvek zo svojich materiálov. '
+                                        'Ak odpoveď v súboroch nie je, Tutor musí napísať presne <b>"Neviem."</b></div>'
+                                    )
+                                    chatbot = gr.Chatbot(label="Chat")
+                                    msg = gr.Textbox(label="✏️ Napíš otázku a stlač Enter")
+                                    clear = gr.Button("🧹 Vyčisti konverzáciu")
+                                    download_audio = gr.File(label="⬇️ Stiahnuť zvuk", interactive=False)
+
+                        # upload handler
+                        upload.upload(handle_file_upload, upload, upload_output)
+
+
+                        # odpoveď tutora – všimni si, že chat_mode ide ako vstup
+                        def respond(message, history, mode):
+                            new_history, audio_file = chat_with_tutor(message, history, mode)
+                            return new_history, audio_file
+
+
+                        msg.submit(
+                            respond,
+                            [msg, chatbot, chat_mode],
+                            [chatbot, download_audio]  # <-- veľmi dôležité!
+                        )
+                        clear.click(lambda: None, None, chatbot, queue=False)
+
+                    # ===== TAB 2 – Drum Lab =====
+                    with gr.TabItem("🥁 Drum Lab"):
+                        with gr.Column(elem_classes="ai-card"):
+                            with gr.Column(elem_classes="ai-card-inner"):
+                                gr.Markdown(
+                                    '<div class="ai-section-title"><span>🎛️</span>Spracovanie audio / video nahrávok</div>'
+                                    '<div class="ai-note">Nahraj krátke video alebo audio s bicími. '
+                                    'Môžeš extrahovať zvuk, oddeliť bicie alebo zlepšiť kvalitu nahrávky.</div>'
+                                )
+
+                                with gr.Row():
+                                    media_file = gr.File(
+                                        label="🎧 Nahraj audio / video",
+                                        file_types=[".mp3", ".wav", ".m4a", ".mp4", ".mov", ".mkv", ".avi"]
+                                    )
+                                    action = gr.Radio(
+                                        ["Extrahovať zvuk", "Oddeliť bicie", "Zlepšiť kvalitu zvuku"],
+                                        label="🔧 Akcia",
+                                        value="Extrahovať zvuk"
+                                    )
+
+                                process_button = gr.Button("🚀 Spusti spracovanie")
+                                process_output_text = gr.Textbox(label="📜 Stav operácie", lines=3)
+                                process_output_audio = gr.Audio(label="🎧 Výsledný zvuk", interactive=False)
+
+
+                                def process_media(file, action):
+                                    if file is None:
+                                        return "⚠️ Nahraj súbor prosím.", None
+
+                                    path = file.name
+                                    if action == "Extrahovať zvuk":
+                                        result = extract_audio(path)
+                                    elif action == "Oddeliť bicie":
+                                        result = separate_drums(path)
+                                    elif action == "Zlepšiť kvalitu zvuku":
+                                        result = enhance_audio(path)
+                                    else:
+                                        return "❌ Neznáma akcia.", None
+
+                                    if result and os.path.exists(result):
+                                        return f"✅ Hotovo! Výstup uložený v: {result}", result
+                                    else:
+                                        return "⚠️ Spracovanie zlyhalo.", None
+
+
+                                process_button.click(
+                                    process_media,
+                                    inputs=[media_file, action],
+                                    outputs=[process_output_text, process_output_audio]
+                                )
+
+            iface.launch(share=True)
+
+
+
+
+
 
 
 
